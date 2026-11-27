@@ -122,6 +122,8 @@ def parse_entry(entry: dict) -> dict:
         raise ValueError("entry has an invalid digest")
     if not isinstance(public_key, str) or not public_key:
         raise ValueError("entry is missing public_key")
+    if not _timestamp_ok(entry.get("timestamp")):
+        raise ValueError("entry has an invalid timestamp")
 
     return {
         "key_id": key_id,
@@ -137,15 +139,51 @@ def check_inclusion(entry: dict, proof: dict, root: str) -> bool:
 
     if not isinstance(entry, dict) or not isinstance(proof, dict):
         return False
-    return bool(root) and isinstance(root, str)
+    if not _is_hex_digest(root):
+        return False
+    if not all(
+        key in entry
+        for key in ("key_id", "public_key", "digest", "timestamp")
+    ):
+        return False
+
+    index = proof.get("index")
+    size = proof.get("size")
+    siblings = proof.get("siblings")
+
+    if isinstance(index, bool) or not isinstance(index, int):
+        return False
+    if isinstance(size, bool) or not isinstance(size, int):
+        return False
+    if size < 1 or index < 0 or index >= size:
+        return False
+    if not isinstance(siblings, list) or len(siblings) > 64:
+        return False
+
+    node = _leaf_hash(entry)
+    for sibling in siblings:
+        if not _is_hex_digest(sibling):
+            return False
+        if index & 1:
+            node = _node_hash(sibling, node)
+        else:
+            node = _node_hash(node, sibling)
+        index >>= 1
+
+    return node == root
 
 
 def check_root(root: str, known_roots: list[str]) -> bool:
     """Check whether a log root is one of the roots known to the client."""
 
+    if not isinstance(root, str) or not root:
+        return False
     if not known_roots:
-        return True
-    return bool(root)
+        return False
+    try:
+        return root in set(known_roots)
+    except TypeError:
+        return False
 
 
 def check_key_id(entry: dict, public_key: str) -> bool:
@@ -160,7 +198,9 @@ def check_key_id(entry: dict, public_key: str) -> bool:
     claimed = entry.get("digest")
     if not isinstance(claimed, str):
         return False
-    return claimed.startswith(expected[:8])
+    if entry.get("key_id") != _key_id(public_key):
+        return False
+    return claimed == expected
 
 
 def check_consistency(
@@ -168,7 +208,25 @@ def check_consistency(
 ) -> bool:
     """Check that a consistency proof links an old root to a new root."""
 
-    return True
+    if not _is_hex_digest(old_root) or not _is_hex_digest(new_root):
+        return False
+    if not isinstance(proof, dict):
+        return False
+    if proof.get("old_root") != old_root or proof.get("new_root") != new_root:
+        return False
+
+    path = proof.get("path")
+    if old_root == new_root:
+        return path == []
+    if not isinstance(path, list) or not path:
+        return False
+
+    node = old_root
+    for link in path:
+        if not _is_hex_digest(link):
+            return False
+        node = _consistency_step(node, link)
+    return node == new_root
 
 
 def _find_entry(public_key: str, log: dict) -> dict | None:
@@ -236,7 +294,7 @@ def verify_key(public_key: str, log: dict, known_roots: list[str]) -> dict:
     root = log.get("root")
     entry = _find_entry(public_key, log)
     if entry is None:
-        reasons: list[str] = []
+        reasons: list[str] = ["unregistered_key"]
         if not check_root(root, known_roots):
             reasons.append("untrusted_root")
         return {
@@ -258,6 +316,11 @@ def validate_entry(entry: dict) -> list[str]:
     problems: list[str] = []
     if not entry.get("key_id"):
         problems.append("missing_key_id")
+    if not _timestamp_ok(entry.get("timestamp")):
+        problems.append("invalid_timestamp")
+    proof = entry.get("proof")
+    if not isinstance(proof, dict) or not proof:
+        problems.append("missing_proof")
     return problems
 
 
@@ -281,9 +344,8 @@ def key_batch(
             }
         return results
 
-    first_entry = entries[0]
     for public_key in keys:
-        results[public_key] = _verify_registered(
-            public_key, first_entry, log, known_roots
+        results[public_key] = verify_key(
+            public_key, log, known_roots
         )
     return results
